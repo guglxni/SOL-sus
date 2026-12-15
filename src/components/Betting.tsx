@@ -1,6 +1,6 @@
 "use client";
 
-import { PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey } from "@solana/web3.js";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -39,12 +39,13 @@ export default function Betting() {
     loading.current = true;
     setStatus({ text: "Loading on-chain markets...", color: "pulse" });
     try {
-      const disc = hex(await accountDisc("MarketState"));
-      const all = await connection.getProgramAccounts(PROGRAM_ID);
-      const found = all.filter(({ account }) => account.data.length >= 8 && hex(account.data.slice(0, 8)) === disc);
+      const disc = hex(accountDisc("MarketState"));
+      const seen = new Set<string>();
       const live: Market[] = [];
-      for (const { pubkey, account } of found) {
-        const m = decodeMarket(account.data);
+      let layer = "base layer";
+
+      const decorate = async (pubkey: PublicKey, data: Uint8Array): Promise<Market> => {
+        const m = decodeMarket(data);
         let rec: BetRecord | null = null;
         if (publicKey) {
           try {
@@ -52,14 +53,46 @@ export default function Betting() {
             if (info) rec = decodeBet(info.data);
           } catch {}
         }
-        live.push({ ...m, pubkey, userYes: rec?.yesAmount ?? 0n, userNo: rec?.noAmount ?? 0n, claimed: rec?.claimed ?? false });
+        return { ...m, pubkey, userYes: rec?.yesAmount ?? 0n, userNo: rec?.noAmount ?? 0n, claimed: rec?.claimed ?? false };
+      };
+
+      // 1) The match this server is writing. While it is delegated the markets only exist on the
+      //    ephemeral rollup, where getProgramAccounts on the base layer cannot see them.
+      try {
+        const r = await fetch("/api/chain/markets", { cache: "no-store" });
+        if (r.ok) {
+          const { game } = await r.json();
+          if (game?.markets?.length) {
+            const erConn = new Connection(game.erUrl, "confirmed");
+            for (const mk of game.markets as { pubkey: string }[]) {
+              try {
+                const info = await erConn.getAccountInfo(new PublicKey(mk.pubkey));
+                if (!info) continue;
+                live.push(await decorate(new PublicKey(mk.pubkey), info.data));
+                seen.add(mk.pubkey);
+              } catch {}
+            }
+            if (seen.size) layer = game.delegated ? "ephemeral rollup" : "base layer";
+          }
+        }
+      } catch {
+        /* server route unavailable: the base-layer scan below still works */
       }
+
+      // 2) Settled markets are committed back to the base layer, which is where claims happen.
+      const all = await connection.getProgramAccounts(PROGRAM_ID);
+      for (const { pubkey, account } of all) {
+        if (seen.has(pubkey.toBase58())) continue;
+        if (account.data.length < 8 || hex(account.data.slice(0, 8)) !== disc) continue;
+        live.push(await decorate(pubkey, account.data));
+      }
+
       live.sort((a, b) => Number(b.gameId - a.gameId) || a.marketIndex - b.marketIndex);
       setMarkets(live);
       setStatus(
         live.length
-          ? { text: `${live.length} live markets · last updated ${new Date().toLocaleTimeString()}`, color: "green" }
-          : { text: "No markets on-chain yet — start a game (python game/main_autonomous.py)", color: "red" },
+          ? { text: `${live.length} live markets · ${layer} · last updated ${new Date().toLocaleTimeString()}`, color: "green" }
+          : { text: "No markets on-chain yet — record a match (Record on Solana) or start one from the game", color: "red" },
       );
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -88,7 +121,17 @@ export default function Betting() {
     setBusy(key(m));
     try {
       toast("Sending transaction...");
-      const sig = await sendTx(await placeBetIx(m.gameId, m.marketIndex, yes, BigInt(Math.round(sol * LAMPORTS_PER_SOL)), publicKey));
+      // A delegated market only accepts place_bet on the rollup that owns it.
+      let txConn = connection;
+      try {
+        const r = await fetch(`/api/chain/er?account=${m.pubkey.toBase58()}`);
+        if (r.ok) {
+          const j = (await r.json()) as { erUrl?: string | null };
+          if (j.erUrl) txConn = new Connection(j.erUrl, "confirmed");
+        }
+      } catch {}
+      const ix = await placeBetIx(m.gameId, m.marketIndex, yes, BigInt(Math.round(sol * LAMPORTS_PER_SOL)), publicKey);
+      const sig = await sendTx([ix], txConn);
       toast(`${yes ? "YES" : "NO"} bet confirmed: ${sig.slice(0, 16)}...`, "success");
       setTimeout(fetchMarkets, 2000);
     } catch (e) {
@@ -103,7 +146,7 @@ export default function Betting() {
     setBusy(key(m));
     try {
       toast("Claiming reward...");
-      const sig = await sendTx(await claimIx(m.gameId, m.marketIndex, publicKey));
+      const sig = await sendTx([await claimIx(m.gameId, m.marketIndex, publicKey)]);
       toast(`Reward claimed: ${sig.slice(0, 16)}...`, "success");
       setTimeout(fetchMarkets, 2000);
     } catch (e) {

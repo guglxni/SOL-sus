@@ -3,7 +3,8 @@ use ephemeral_rollups_sdk::anchor::{commit, delegate, ephemeral};
 use ephemeral_rollups_sdk::ephem::commit_and_undelegate_accounts;
 use ephemeral_rollups_sdk::cpi::{DelegateConfig, delegate_account, DelegateAccounts};
 
-// Valid placeholder — replace with the real ID after `anchor deploy` prints it.
+// Real devnet program id (deployed; see docs/DEPLOYMENT.md). `anchor deploy` prints the same id
+// because the program keypair in target/deploy is what created it.
 declare_id!("7jhhQhPfuJZVbB7CZmmcRBvXSKXBPf3J9fpnfcJhi2qi");
 
 // ─────────────────────────────────────────────────────────────
@@ -18,24 +19,27 @@ pub mod monadsus_solana {
 
     // ── AGENT REGISTRY ────────────────────────────────────────
 
-    /// Create AgentStats PDA. Idempotent across games.
+    /// Create (or refresh) the AgentStats PDA. Idempotent across games.
     /// Replaces: AgentRegistry.registerAgent(name)
     pub fn register_agent(ctx: Context<RegisterAgent>, colour: String) -> Result<()> {
         let s = &mut ctx.accounts.agent_stats;
         s.colour = colour.clone();
-        s.games_played = 0;
-        s.wins = 0;
+        s.authority = ctx.accounts.authority.key();
         s.bump = ctx.bumps.agent_stats;
         emit!(AgentCreated { colour, authority: ctx.accounts.authority.key() });
         Ok(())
     }
 
-    /// Update AgentStats after a game.
+    /// Update AgentStats after a game. Only the authority that registered the agent may do it,
+    /// so nobody can inflate another colour's record.
     /// Replaces: AgentRegistry.updateAgent(id, won)
-    pub fn update_agent(ctx: Context<UpdateAgent>, colour: String, won: bool) -> Result<()> {
+    pub fn update_agent(ctx: Context<UpdateAgent>, _colour: String, won: bool) -> Result<()> {
         let s = &mut ctx.accounts.agent_stats;
-        s.games_played += 1;
-        if won { s.wins += 1; }
+        require!(s.authority == ctx.accounts.authority.key(), MonadSusError::NotAgentAuthority);
+        s.games_played = s.games_played.saturating_add(1);
+        if won {
+            s.wins = s.wins.saturating_add(1);
+        }
         emit!(AgentUpdated { colour: s.colour.clone(), won });
         Ok(())
     }
@@ -174,11 +178,11 @@ pub mod monadsus_solana {
             record.bump = ctx.bumps.bet_record;
         }
         if yes {
-            market.yes_pool += amount_lamports;
-            record.yes_amount += amount_lamports;
+            market.yes_pool = market.yes_pool.checked_add(amount_lamports).ok_or(MonadSusError::PoolOverflow)?;
+            record.yes_amount = record.yes_amount.checked_add(amount_lamports).ok_or(MonadSusError::PoolOverflow)?;
         } else {
-            market.no_pool += amount_lamports;
-            record.no_amount += amount_lamports;
+            market.no_pool = market.no_pool.checked_add(amount_lamports).ok_or(MonadSusError::PoolOverflow)?;
+            record.no_amount = record.no_amount.checked_add(amount_lamports).ok_or(MonadSusError::PoolOverflow)?;
         }
         emit!(BetPlaced {
             game_id: market.game_id,
@@ -192,7 +196,9 @@ pub mod monadsus_solana {
 
     // ── SETTLEMENT ────────────────────────────────────────────
 
-    /// Mark GameState as Finished on the ER before commit.
+    /// Mark GameState as Finished on the ER before commit, and store the match's replay hash.
+    /// The hash is the SHA-256 of the match event log (see src/chain/replay.ts), so anyone can
+    /// re-derive it from the downloaded replay and compare it with what this account holds.
     /// After this confirms, TypeScript calls:
     ///   MagicIntentBundleBuilder.cauIntent(gameStatePda, marketStatePda).build()
     /// to commit + undelegate both accounts back to base layer.
@@ -202,6 +208,7 @@ pub mod monadsus_solana {
         imposter_colour: String,
         winner: String,
         outcomes: Vec<bool>,
+        replay_hash: [u8; 32],
     ) -> Result<()> {
         let gs = &mut ctx.accounts.game_state;
         require!(gs.status == GameStatus::Running, MonadSusError::GameNotRunning);
@@ -209,7 +216,8 @@ pub mod monadsus_solana {
         gs.status = GameStatus::Finished;
         gs.imposter_colour = imposter_colour.clone();
         gs.winner = winner.clone();
-        emit!(GameFinished { game_id, imposter_colour, winner, outcomes });
+        gs.game_hash = replay_hash;
+        emit!(GameFinished { game_id, imposter_colour, winner, outcomes, replay_hash });
         Ok(())
     }
 
@@ -240,7 +248,9 @@ pub mod monadsus_solana {
     }
 
     /// Base-layer: mark a single market resolved after GameState committed back.
-    /// Call once per market. Replaces: GameResolver.resolveGame (per-market)
+    /// Call once per market. Only the game's resolver may set an outcome, so a third party
+    /// cannot resolve (and drain) markets of a finished game.
+    /// Replaces: GameResolver.resolveGame (per-market)
     pub fn resolve_market_base(
         ctx: Context<ResolveMarketBase>,
         _game_id: u64,
@@ -249,10 +259,16 @@ pub mod monadsus_solana {
     ) -> Result<()> {
         let gs = &ctx.accounts.game_state;
         require!(gs.status == GameStatus::Finished, MonadSusError::WrongStatus);
+        require!(gs.resolver == ctx.accounts.authority.key(), MonadSusError::NotResolver);
         let m = &mut ctx.accounts.market_state;
         require!(!m.resolved, MonadSusError::MarketAlreadyResolved);
         m.resolved = true;
         m.outcome = outcome;
+        emit!(MarketResolved {
+            game_id: m.game_id,
+            market_index: m.market_index,
+            outcome,
+        });
         Ok(())
     }
 
@@ -276,11 +292,15 @@ pub mod monadsus_solana {
         require!(user_bet > 0, MonadSusError::NoBetOnWinningSide);
 
         let payout = (user_bet as u128)
-            .checked_mul(total_pool as u128).unwrap()
-            .checked_div(winning_pool as u128).unwrap() as u64;
+            .checked_mul(total_pool as u128).ok_or(MonadSusError::PoolOverflow)?
+            .checked_div(winning_pool as u128).ok_or(MonadSusError::PoolOverflow)? as u64;
+
+        // The market PDA custodies the pools; never pay out more than it actually holds.
+        let market_info = market.to_account_info();
+        require!(payout <= market_info.lamports(), MonadSusError::PoolOverflow);
 
         record.claimed = true;
-        **market.to_account_info().try_borrow_mut_lamports()? -= payout;
+        **market_info.try_borrow_mut_lamports()? -= payout;
         **ctx.accounts.bettor.to_account_info().try_borrow_mut_lamports()? += payout;
 
         emit!(RewardClaimed {
@@ -303,9 +323,10 @@ pub struct AgentStats {
     pub colour: String,         // 4 + 32
     pub games_played: u64,
     pub wins: u64,
+    pub authority: Pubkey,      // who may update this record
     pub bump: u8,
 }
-impl AgentStats { pub const LEN: usize = 8 + 4 + 32 + 8 + 8 + 1; }
+impl AgentStats { pub const LEN: usize = 8 + 4 + 32 + 8 + 8 + 32 + 1; }
 
 #[account]
 #[derive(Default)]
@@ -359,7 +380,7 @@ impl BetRecord { pub const LEN: usize = 8 + 32 + 8 + 8 + 1 + 1; }
 #[instruction(colour: String)]
 pub struct RegisterAgent<'info> {
     #[account(
-        init, payer = authority, space = AgentStats::LEN,
+        init_if_needed, payer = authority, space = AgentStats::LEN,
         seeds = [b"agent", colour.as_bytes()], bump
     )]
     pub agent_stats: Account<'info, AgentStats>,
@@ -538,8 +559,9 @@ pub enum GameStatus {
 #[event] pub struct GameCreated    { pub game_id: u64,   pub game_hash: [u8; 32] }
 #[event] pub struct GameFinished   {
     pub game_id: u64, pub imposter_colour: String,
-    pub winner: String, pub outcomes: Vec<bool>,
+    pub winner: String, pub outcomes: Vec<bool>, pub replay_hash: [u8; 32],
 }
+#[event] pub struct MarketResolved { pub game_id: u64, pub market_index: u8, pub outcome: bool }
 #[event] pub struct MarketCreated  { pub game_id: u64, pub market_index: u8, pub question: String }
 #[event] pub struct BetPlaced      {
     pub game_id: u64, pub market_index: u8,
@@ -568,4 +590,6 @@ pub enum MonadSusError {
     #[msg("No bet on winning side")]       NoBetOnWinningSide,
     #[msg("Reward already claimed")]       AlreadyClaimed,
     #[msg("Winning pool is empty")]        EmptyPool,
+    #[msg("Caller does not own this agent record")] NotAgentAuthority,
+    #[msg("Pool or payout overflow")]      PoolOverflow,
 }

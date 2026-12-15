@@ -33,6 +33,8 @@ export class ChainRecorder {
 
   start(colours: Colour[]) {
     this.onStatus("chain: creating game + markets…");
+    // Seed commitment stored by create_game. finish_game overwrites it with the real replay hash,
+    // so the value that ends up on chain is the SHA-256 of the downloaded replay.
     const hash = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
     this.enqueue("start", async () => {
       const j = await this.post("start", { colours, hash });
@@ -51,12 +53,12 @@ export class ChainRecorder {
     });
   }
 
-  end(winner: "CREW" | "IMPOSTER", imposter: Colour, alive: Colour[]) {
+  end(winner: "CREW" | "IMPOSTER", imposter: Colour, alive: Colour[], replayHash: string) {
     this.enqueue("end", async () => {
       if (this.gameId == null) return;
       this.onStatus("chain: settling markets (finish → commit → resolve)…");
-      const j = await this.post("end", { gameId: this.gameId, winner, imposter, alive });
-      this.onStatus(`chain: game ${this.gameId} settled, ${j.resolved} markets resolved`);
+      const j = await this.post("end", { gameId: this.gameId, winner, imposter, alive, replayHash });
+      this.onStatus(`chain: game ${this.gameId} settled, ${j.resolved} markets resolved, replay ${replayHash.slice(0, 10)}…`);
     });
   }
 }

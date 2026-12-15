@@ -42,13 +42,13 @@ export function useWallet() {
   }, []);
 
   const sendTx = useCallback(
-    async (...ixs: Transaction["instructions"]) => {
+    async (ixs: Transaction["instructions"], conn: Connection = connection) => {
       if (!publicKey || !window.solana) throw new Error("Connect Phantom first");
-      const { blockhash } = await connection.getLatestBlockhash();
+      const { blockhash } = await conn.getLatestBlockhash();
       const tx = new Transaction({ recentBlockhash: blockhash, feePayer: publicKey }).add(...ixs);
       const signed = await window.solana.signTransaction(tx);
-      const sig = await connection.sendRawTransaction(signed.serialize());
-      await connection.confirmTransaction(sig, "confirmed");
+      const sig = await conn.sendRawTransaction(signed.serialize());
+      await conn.confirmTransaction(sig, "confirmed");
       return sig;
     },
     [connection, publicKey],

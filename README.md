@@ -73,10 +73,35 @@ Every match can be recorded on Solana. The Anchor program in `contracts/monadsus
    Solana, and `resolve_market_base` resolves each market on the base layer.
 6. `claim_reward` pays winners pro rata: `your bet x total pool / winning pool`.
 
-After any match, **Download replay** saves the full event log and shows its SHA-256 hash, the same value stored on chain.
+After any match, **Download replay** saves the full event log and shows its SHA-256 hash. That hash is
+what `finish_game` writes into `GameState.game_hash`, so the value on chain is one you can recompute
+from the downloaded file.
+
+The betting page reads live markets from whichever layer owns them: delegated markets come from the
+ephemeral rollup (`GET /api/chain/markets`, `GET /api/chain/er?account=…`), and settled markets come
+from the base layer, which is where `claim_reward` pays out.
 
 Tick the toolbar checkbox **Record on Solana (next match)** to make the game write its own match on chain. This spends
 SOL from the configured devnet keypair, so it is off unless you enable it (see below).
+
+## Why this fits Blitz v11
+
+Solana Blitz v11 (MagicBlock, Dec 15–22 2026) asks for a real-time app where users own, trade and win
+assets they actually own, and requires every submission to integrate MagicBlock's Ephemeral Rollup or
+VRF. This build uses the rollup end to end:
+
+- The match `GameState` and every prediction market are PDAs of this program, created on devnet and
+  delegated to an ephemeral rollup for the duration of the match.
+- Kills, meetings, votes and ejections are written to the rollup as `record_game_tick` transactions
+  while the match runs, so the on-chain record keeps up with a 60 Hz game.
+- At the end, `finish_game` stores the replay hash, `commit_and_undelegate_game` settles the accounts
+  back to the base layer, and each market is resolved and paid out on the base layer.
+- Spectators bet YES/NO with real SOL on those markets; payouts are pro rata
+  (`your bet × total pool / winning pool`) from lamports the program custodies.
+
+Nothing here is mocked: `src/chain/ix.ts` builds every instruction by hand, and
+`scripts/chain-encoding-test.ts` checks those bytes and account lists against the program's own
+encoding so the client cannot drift from the deployed contract.
 
 ## Run it
 
@@ -110,11 +135,15 @@ To build and deploy the program:
 
 ```bash
 cd contracts/monadsus-solana
-anchor build && anchor deploy --provider.cluster devnet
+# agave 2.3.x ships platform-tools v1.48 (rust 1.84), which cannot build the edition-2024 crates in
+# this lockfile. Pin a newer platform-tools:
+cargo-build-sbf --tools-version v1.58 --manifest-path programs/monadsus-solana/Cargo.toml
+solana program deploy --program-id target/deploy/monadsus_solana-keypair.json \
+  --url https://rpc.magicblock.app/devnet target/deploy/monadsus_solana.so
 ```
 
-Put the printed program id in `declare_id!` in `lib.rs` and in `NEXT_PUBLIC_MONADSUS_PROGRAM_ID`. More in
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+The program id lives in `declare_id!` in `lib.rs`, in `NEXT_PUBLIC_MONADSUS_PROGRAM_ID`, and in the
+keypair you deploy with. More in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Repo map
 

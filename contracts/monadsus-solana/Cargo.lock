@@ -1358,6 +1358,7 @@ version = "0.1.0"
 dependencies = [
  "anchor-lang",
  "ephemeral-rollups-sdk",
+ "serde_json",
 ]
 
 [[package]]

@@ -11,7 +11,15 @@ export async function POST(req: NextRequest) {
   try {
     const b = await req.json();
     if (b.winner !== "CREW" && b.winner !== "IMPOSTER") return NextResponse.json({ error: "winner required" }, { status: 400 });
-    return NextResponse.json(await endOnChain(Number(b.gameId), b.winner, String(b.imposter ?? ""), Array.isArray(b.alive) ? b.alive.map(String) : []));
+    const hash = String(b.replayHash ?? "");
+    if (!/^[0-9a-f]{64}$/i.test(hash)) return NextResponse.json({ error: "replayHash: 64-char sha256 hex required" }, { status: 400 });
+    return NextResponse.json(await endOnChain(
+      Number(b.gameId),
+      b.winner,
+      String(b.imposter ?? ""),
+      Array.isArray(b.alive) ? b.alive.map(String) : [],
+      hash,
+    ));
   } catch (e) {
     return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }

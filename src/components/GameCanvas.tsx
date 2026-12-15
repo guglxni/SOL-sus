@@ -74,8 +74,10 @@ export default function GameCanvas({ mode }: { mode: GameMode }) {
         if (e.kind === "win") {
           au.stop("music");
           au.play(e.data?.winner === "CREW" ? "victory_crew" : "victory_imposter");
-          buildReplay(s).then((r) => setReplayHash(r.hash));
-          recorder.current?.end(e.data?.winner as "CREW" | "IMPOSTER", s.imposter, s.aliveColours());
+          buildReplay(s).then((r) => {
+            setReplayHash(r.hash);
+            recorder.current?.end(e.data?.winner as "CREW" | "IMPOSTER", s.imposter, s.aliveColours(), r.hash);
+          });
         }
         if (e.kind === "vent") au.play("vent");
       },
