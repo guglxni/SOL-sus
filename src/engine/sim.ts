@@ -300,26 +300,83 @@ export class Sim {
     return null;
   }
 
+  /**
+   * Sweep one axis of a sprite box from `from` to `to` and return the coordinate where it first
+   * touches a wall, or null when the path is clear.
+   *
+   * The old code moved both axes and then snapped the sprite to whichever wall happened to come
+   * first in the map file, which teleported it to the far side of a room whenever two walls were
+   * in play and let diagonal movement cut corners. Sweeping the leading edge against the walls the
+   * sprite actually crosses fixes both: a blocked axis stops at the wall face, the other axis keeps
+   * its motion, so walking diagonally into a wall slides along it.
+   */
+  private sweepAxis(
+    from: number,
+    to: number,
+    other: number,
+    size: number,
+    otherSize: number,
+    axis: 0 | 1,
+  ): number | null {
+    const dir = Math.sign(to - from);
+    if (!dir) return null;
+    let best: number | null = null;
+    for (const w of this.map.walls) {
+      const wPos = axis === 0 ? w[0] : w[1];
+      const wSize = axis === 0 ? w[2] : w[3];
+      const wOther = axis === 0 ? w[1] : w[0];
+      const wOtherSize = axis === 0 ? w[3] : w[2];
+      // Only walls the sprite actually overlaps on the other axis can block it.
+      if (other + otherSize <= wOther || other >= wOther + wOtherSize) continue;
+      if (dir > 0) {
+        const edge = wPos - size;
+        if (edge >= from - 1e-6 && edge < to) best = best === null ? edge : Math.min(best, edge);
+      } else {
+        const edge = wPos + wSize;
+        if (edge <= from + 1e-6 && edge > to) best = best === null ? edge : Math.max(best, edge);
+      }
+    }
+    return best;
+  }
+
+  /** Push a sprite out of any wall it is already standing in (spawns, vent teleports). */
+  private depenetrate(e: Entity) {
+    for (let guard = 0; guard < 4; guard++) {
+      const hit = this.firstWallHit(e.x, e.y);
+      if (!hit) return;
+      const pushLeft = e.x + SPRITE_W - hit[0];
+      const pushRight = hit[0] + hit[2] - e.x;
+      const pushUp = e.y + SPRITE_H - hit[1];
+      const pushDown = hit[1] + hit[3] - e.y;
+      const min = Math.min(pushLeft, pushRight, pushUp, pushDown);
+      if (min === pushLeft) e.x = hit[0] - SPRITE_W;
+      else if (min === pushRight) e.x = hit[0] + hit[2];
+      else if (min === pushUp) e.y = hit[1] - SPRITE_H;
+      else e.y = hit[1] + hit[3];
+    }
+  }
+
   private stepPhysics() {
     for (const e of this.entities.values()) {
-      e.x += e.vx * DT;
-      e.y += e.vy * DT;
-      // x axis
-      let hit = this.firstWallHit(e.x, e.y);
-      if (hit) {
-        if (e.vx > 0) e.x = hit[0] - SPRITE_W;
-        if (e.vx < 0) e.x = hit[0] + hit[2];
-        e.vx = 0;
+      if (e.vx !== 0) {
+        const from = e.x;
+        const to = from + e.vx * DT;
+        const stop = this.sweepAxis(from, to, e.y, SPRITE_W, SPRITE_H, 0);
+        e.x = stop ?? to;
+        if (stop !== null) e.vx = 0;
       }
-      // y axis
-      hit = this.firstWallHit(e.x, e.y);
-      if (hit) {
-        if (e.vy > 0) e.y = hit[1] - SPRITE_H;
-        if (e.vy < 0) e.y = hit[1] + hit[3];
-        e.vy = 0;
+      if (e.vy !== 0) {
+        const from = e.y;
+        const to = from + e.vy * DT;
+        const stop = this.sweepAxis(from, to, e.x, SPRITE_H, SPRITE_W, 1);
+        e.y = stop ?? to;
+        if (stop !== null) e.vy = 0;
       }
       // The Tiled map has no boundary walls on its outer edge, so the Python game
       // lets agents wander off into the void; keep them inside the map here.
+      e.x = Math.max(0, Math.min(this.map.pixelWidth - SPRITE_W, e.x));
+      e.y = Math.max(0, Math.min(this.map.pixelHeight - SPRITE_H, e.y));
+      this.depenetrate(e);
       e.x = Math.max(0, Math.min(this.map.pixelWidth - SPRITE_W, e.x));
       e.y = Math.max(0, Math.min(this.map.pixelHeight - SPRITE_H, e.y));
     }
@@ -330,8 +387,10 @@ export class Sim {
   tryKill(killerC: Colour, victimC: Colour): boolean {
     const killer = this.ent(killerC);
     const victim = this.ent(victimC);
+    if (this.phase !== "playing") return false;
     if (!victim.alive || !killer.alive || this.role(killerC) !== "IMPOSTER" || this.killCooldown > 0) return false;
     if (this.hidden.has(killerC) || this.hidden.has(victimC)) return false;
+    if (killerC === victimC) return false;
     if (this.dist(killer, victim) > KILL_RANGE) return false;
     victim.alive = false;
     victim.vx = victim.vy = 0;
@@ -524,6 +583,8 @@ export class Sim {
   private humanAction(c: Colour): Action {
     const i = this.inputFor(c);
     if (i.frozen) return { type: "NONE" };
+    // Inside a vent the imposter stays put: no walking, no killing.
+    if (this.hidden.has(c)) return { type: "NONE" };
     if (i.kill && !this.killLatches.has(c) && this.role(c) === "IMPOSTER" && this.killCooldown <= 0) {
       this.killLatches.add(c);
       const e = this.ent(c);
@@ -611,13 +672,16 @@ export class Sim {
     return true;
   }
 
-  /** ALT while hidden: jump to a random vent. */
+  /** ALT while hidden: jump to another vent. */
   ventTeleport(c: Colour): boolean {
     if (!this.hidden.has(c) || this.ventCd > 0) return false;
     const [x, y] = choice(this.rng, this.map.ventTeleports);
     const e = this.ent(c);
     e.x = x;
     e.y = y;
+    // Some vent destinations sit inside furniture on the Tiled map; never leave the imposter
+    // stuck in geometry where they cannot be seen but also cannot move.
+    this.depenetrate(e);
     this.ventCd = 45;
     return true;
   }
@@ -647,6 +711,11 @@ export class Sim {
   }
 
   taskCompleted(id: string) {
+    // Imposters have fake tasks: doing one must not count towards the crew's task win.
+    if (this.human && this.role(this.human) === "IMPOSTER") {
+      this.log("task", `Fake task done: ${id} (imposter)`, { id, fake: true });
+      return;
+    }
     this.tasksDone++;
     this.log("task", `Task complete: ${id} (${this.tasksDone}/${NO_OF_MISSIONS})`, { id });
     if (this.phase === "playing") this.checkWin();

@@ -11,7 +11,8 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "mp-server": "node server/mp-server.mjs",
-    "test": "tsx scripts/headless-test.ts && tsx scripts/abilities-test.ts && tsx scripts/multi-test.ts"
+    "test": "tsx scripts/headless-test.ts && tsx scripts/abilities-test.ts && tsx scripts/multi-test.ts",
+    "test:mechanics": "tsx scripts/mechanics-test.ts"
   },
   "dependencies": {
     "@solana/web3.js": "^1.95.3",
