@@ -139,9 +139,12 @@ jobs:
       - name: LiteSVM program test
         run: npm run test:program
 
-      # client instruction/account encoding vs the program's own (cargo test --test encoding)
+      # client instruction/account encoding vs the program's own: the Rust test writes the
+      # program-side bytes to target/chain-expected.json, the TS check compares the client builders
       - name: Encoding check
-        run: npx tsx scripts/chain-encoding-test.ts
+        run: |
+          (cd contracts/solsus-solana && cargo test --locked --test encoding)
+          npx tsx scripts/chain-encoding-test.ts
 
   # Single required status check for branch protection: passes only when every job above passed.
   ci-ok:
