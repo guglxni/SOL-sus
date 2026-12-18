@@ -10,6 +10,7 @@
 // writing the game account the way callback_pick_imposter would. scripts/e2e-test.ts covers devnet.
 import { existsSync } from "node:fs";
 import { Keypair, LAMPORTS_PER_SOL, PublicKey, Transaction, TransactionInstruction } from "@solana/web3.js";
+import { address, getTransactionDecoder, lamports as asLamports, type Address } from "@solana/kit";
 import { Clock, FailedTransactionMetadata, LiteSVM, TransactionMetadata } from "litesvm";
 import {
   PROGRAM_ID, SESSION_PROGRAM_ID, CANCEL_AFTER_SECS, MAX_POSITIONS, accountDisc, configPda, decodeGameState, decodeMarket,
@@ -26,10 +27,26 @@ for (const f of [PROGRAM_SO, SESSION_SO]) {
   }
 }
 
+// LiteSVM 1.x (SBPF v3 support, which devnet requires) speaks @solana/kit types; the instruction
+// builders and keypairs stay web3.js, so these adapters convert at the edge.
 const SOL = BigInt(LAMPORTS_PER_SOL);
+const A = (k: PublicKey): Address => address(k.toBase58());
 const svm = new LiteSVM();
-svm.addProgramFromFile(PROGRAM_ID, PROGRAM_SO);
-svm.addProgramFromFile(SESSION_PROGRAM_ID, SESSION_SO);
+svm.addProgramFromFile(A(PROGRAM_ID), PROGRAM_SO);
+svm.addProgramFromFile(A(SESSION_PROGRAM_ID), SESSION_SO);
+const txDecoder = getTransactionDecoder();
+
+interface Acc { data: Uint8Array; owner: PublicKey; lamports: bigint }
+function getAccount(k: PublicKey): Acc | null {
+  const a = svm.getAccount(A(k));
+  if (!a.exists) return null;
+  return { data: a.data, owner: new PublicKey(a.programAddress), lamports: a.lamports };
+}
+function setAccount(k: PublicKey, owner: PublicKey, data: Uint8Array, lamports: bigint) {
+  svm.setAccount({
+    address: A(k), programAddress: A(owner), data, lamports: asLamports(lamports), executable: false, space: BigInt(data.length),
+  });
+}
 
 let passed = 0;
 const cu: Record<string, bigint> = {};
@@ -39,17 +56,17 @@ function assert(cond: unknown, msg: string): asserts cond {
 }
 const wallet = (sol = 10n) => {
   const k = Keypair.generate();
-  svm.airdrop(k.publicKey, sol * SOL);
+  svm.airdrop(A(k.publicKey), asLamports(sol * SOL));
   return k;
 };
-const lamports = (k: PublicKey) => svm.getBalance(k) ?? 0n;
+const lamports = (k: PublicKey): bigint => svm.getBalance(A(k)) ?? 0n;
 
 function send(signers: Keypair[], ...ixs: TransactionInstruction[]) {
   const tx = new Transaction().add(...ixs);
   tx.feePayer = signers[0].publicKey;
   tx.recentBlockhash = svm.latestBlockhash();
   tx.sign(...signers);
-  const r = svm.sendTransaction(tx);
+  const r = svm.sendTransaction(txDecoder.decode(tx.serialize()));
   svm.expireBlockhash(); // identical retries get a fresh signature
   return r;
 }
@@ -71,13 +88,13 @@ function fails(label: string, errorName: string, signers: Keypair[], ...ixs: Tra
 }
 
 // ---- state helpers ----------------------------------------------------------
-const game = (id: number) => decodeGameState(svm.getAccount(gamePda(id))!.data);
-const market = (id: number, i: number) => decodeMarket(svm.getAccount(marketPda(id, i))!.data);
-const ticket = (id: number, owner: PublicKey) => decodeTicket(svm.getAccount(ticketPda(id, owner))!.data);
+const game = (id: number) => decodeGameState(getAccount(gamePda(id))!.data);
+const market = (id: number, i: number) => decodeMarket(getAccount(marketPda(id, i))!.data);
+const ticket = (id: number, owner: PublicKey) => decodeTicket(getAccount(ticketPda(id, owner))!.data);
 
 /** Patch GameState the way callback_pick_imposter does (VRF cannot run here): status + imposter_index. */
 function simulateVrfPick(id: number, imposterIndex: number) {
-  const acc = svm.getAccount(gamePda(id))!;
+  const acc = getAccount(gamePda(id))!;
   const d = Buffer.from(acc.data);
   let o = 8 + 8 + 32;
   const statusAt = o;
@@ -90,7 +107,7 @@ function simulateVrfPick(id: number, imposterIndex: number) {
   o += 8 + 1; // tick_count, bump
   d[statusAt] = 1; // Running
   d[o] = imposterIndex;
-  svm.setAccount(gamePda(id), { ...acc, data: d });
+  setAccount(gamePda(id), acc.owner, d, acc.lamports);
 }
 function setTime(unix: bigint) {
   const c = svm.getClock();
@@ -103,7 +120,7 @@ const admin = wallet(100n);
   const [cfg, bump] = PublicKey.findProgramAddressSync([Buffer.from("config")], PROGRAM_ID);
   assert(cfg.equals(configPda()), "config pda");
   const data = Buffer.concat([Buffer.from(accountDisc("Config")), admin.publicKey.toBuffer(), Buffer.from([bump])]);
-  svm.setAccount(cfg, { executable: false, owner: PROGRAM_ID, lamports: Number(svm.minimumBalanceForRentExemption(BigInt(data.length))), data, rentEpoch: 0 });
+  setAccount(cfg, PROGRAM_ID, data, svm.minimumBalanceForRentExemption(BigInt(data.length)));
 }
 setTime(1_800_000_000n);
 
@@ -142,7 +159,7 @@ const bobSession = Keypair.generate();
 const now = Number(svm.getClock().unixTimestamp);
 ok("create_session_v2", [bob, bobSession], ixCreateSession(bobSession.publicKey, bob.publicKey, now + 3600, SOL / 100n));
 assert(lamports(bobSession.publicKey) === SOL / 100n, "session key topped up");
-assert(svm.getAccount(sessionTokenPda(bobSession.publicKey, bob.publicKey))?.owner.equals(SESSION_PROGRAM_ID), "session token created");
+assert(getAccount(sessionTokenPda(bobSession.publicKey, bob.publicKey))?.owner.equals(SESSION_PROGRAM_ID), "session token created");
 ok("place_bet (session key)", [bobSession], ixPlaceBet(G, 1, false, (2n * SOL) / 10n, bob.publicKey, bobSession.publicKey));
 ok("place_bet (session, user market)", [bobSession], ixPlaceBet(G, 130, true, SOL / 10n, bob.publicKey, bobSession.publicKey));
 {
@@ -198,7 +215,7 @@ fails("claim with missing markets", "WrongMarketAccounts", [bob], ixClaimTicket(
   ok("claim_ticket alice (winner, sent by a third party)", [mallory], ixClaimTicket(G, alice.publicKey, [1]));
   // won: 0.3 × 0.5 / 0.3 = 0.5 SOL, plus 1.2 unspent, plus the ticket rent
   assert(lamports(alice.publicKey) - before === SOL / 2n + (12n * SOL) / 10n + rent, "alice paid pool share + refund + rent");
-  assert(svm.getAccount(ticketPda(G, alice.publicKey)) === null || lamports(ticketPda(G, alice.publicKey)) === 0n, "ticket closed");
+  assert(getAccount(ticketPda(G, alice.publicKey)) === null || lamports(ticketPda(G, alice.publicKey)) === 0n, "ticket closed");
 }
 {
   const before = lamports(bob.publicKey);
@@ -211,7 +228,7 @@ fails("claim with missing markets", "WrongMarketAccounts", [bob], ixClaimTicket(
 fails("claim twice", "AccountNotInitialized", [alice], ixClaimTicket(G, alice.publicKey, [1]));
 {
   const m = market(G, 1);
-  const rent = svm.minimumBalanceForRentExemption(BigInt(svm.getAccount(marketPda(G, 1))!.data.length));
+  const rent = svm.minimumBalanceForRentExemption(BigInt(getAccount(marketPda(G, 1))!.data.length));
   assert(lamports(marketPda(G, 1)) === rent, `market #1 paid out exactly its pools (${lamports(marketPda(G, 1)) - rent} left over)`);
   assert(m.resolved && m.outcome, "market resolved YES");
 }

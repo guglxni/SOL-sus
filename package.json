@@ -25,11 +25,12 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
+    "@solana/kit": "^8.6.0",
     "@types/node": "^22.20.7",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@types/ws": "^8.18.2",
-    "litesvm": "^0.8.0",
+    "litesvm": "^1.6.4",
     "tsx": "^4.23.15",
     "typescript": "^5.6.0"
   }
