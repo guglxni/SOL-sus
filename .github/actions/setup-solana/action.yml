@@ -1,0 +1,45 @@
+name: Set up Solana (Agave) toolchain
+description: >
+  Installs the Agave CLI (solana, cargo-build-sbf and the platform tools it pulls) and caches it.
+  Agave 4.x builds SBPF v3 programs, which is what devnet accepts for new deployments.
+
+inputs:
+  agave-version:
+    description: Agave release to install (without the leading v).
+    default: "4.4.1"
+
+outputs:
+  version:
+    description: Output of `solana --version`.
+    value: ${{ steps.version.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Agave install and platform tools
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.local/share/solana/install
+          ~/.cache/solana
+        key: agave-${{ runner.os }}-${{ runner.arch }}-${{ inputs.agave-version }}
+
+    - name: Install Agave ${{ inputs.agave-version }}
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        AGAVE_VERSION: ${{ inputs.agave-version }}
+      run: sh -c "$(curl -sSfL "https://release.anza.xyz/v${AGAVE_VERSION}/install")"
+
+    - name: Add Agave to PATH
+      shell: bash
+      run: echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+
+    - name: Report version
+      id: version
+      shell: bash
+      run: |
+        v="$(solana --version)"
+        echo "$v"
+        echo "version=$v" >> "$GITHUB_OUTPUT"
