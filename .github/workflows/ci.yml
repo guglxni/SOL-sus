@@ -85,40 +85,19 @@ jobs:
       - name: Host tests
         run: cargo test --locked
 
-      - uses: ./.github/actions/setup-solana
+      # cargo build-sbf with Agave, refusing anything but an SBPF v3 ELF (the only version devnet
+      # accepts for new deployments; an older cargo-build-sbf silently emits v0).
+      - name: Build SBF program
+        id: build
+        uses: ./.github/actions/build-program
         with:
           agave-version: ${{ env.AGAVE_VERSION }}
-
-      - name: Build SBF program
-        run: cargo build-sbf --manifest-path programs/solsus-solana/Cargo.toml
-
-      # Devnet only accepts new SBPF v3 deployments (e_machine EM_BPF=247, e_flags 3). An older
-      # cargo-build-sbf silently emits v0, which builds and runs in local VMs but fails to deploy.
-      - name: Check SBPF version and record artifact
-        run: |
-          so=target/deploy/solsus_solana.so
-          read -r machine flags < <(python3 -c "import struct,sys;d=open(sys.argv[1],'rb').read();print(struct.unpack_from('<H',d,18)[0],struct.unpack_from('<I',d,48)[0])" "$so")
-          size=$(stat -c %s "$so")
-          sum=$(sha256sum "$so" | cut -d' ' -f1)
-          {
-            echo "### Program build"
-            echo "| | |"
-            echo "|---|---|"
-            echo "| Agave | \`$(solana --version)\` |"
-            echo "| ELF | e_machine \`$machine\`, e_flags \`$flags\` |"
-            echo "| Size | $size bytes |"
-            echo "| SHA-256 | \`$sum\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$machine" != 247 ] || [ "$flags" != 3 ]; then
-            echo "::error file=$so::expected SBPF v3 (e_machine 247, e_flags 3), got e_machine $machine e_flags $flags"
-            exit 1
-          fi
 
       - name: Upload program artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: solsus_solana-${{ github.sha }}
-          path: contracts/solsus-solana/target/deploy/solsus_solana.so
+          path: ${{ steps.build.outputs.so-path }}
           if-no-files-found: error
           retention-days: 14
 

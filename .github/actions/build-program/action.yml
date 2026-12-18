@@ -1,0 +1,62 @@
+name: Build Solana program
+description: >
+  Builds contracts/solsus-solana with cargo build-sbf, refuses anything but an SBPF v3 ELF (the only
+  version devnet accepts for new deployments) and reports size and SHA-256.
+
+inputs:
+  agave-version:
+    description: Agave release used to build.
+    default: "4.4.1"
+
+outputs:
+  so-path:
+    description: Path of the built program, relative to the repository root.
+    value: contracts/solsus-solana/target/deploy/solsus_solana.so
+  sha256:
+    description: SHA-256 of the built program.
+    value: ${{ steps.check.outputs.sha256 }}
+  declared-id:
+    description: Program id in declare_id! (lib.rs).
+    value: ${{ steps.check.outputs.declared_id }}
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
+
+    - uses: ./.github/actions/setup-solana
+      with:
+        agave-version: ${{ inputs.agave-version }}
+
+    - name: cargo build-sbf
+      shell: bash
+      working-directory: contracts/solsus-solana
+      run: cargo build-sbf --manifest-path programs/solsus-solana/Cargo.toml
+
+    - name: Check SBPF version
+      id: check
+      shell: bash
+      working-directory: contracts/solsus-solana
+      run: |
+        so=target/deploy/solsus_solana.so
+        read -r machine flags < <(python3 -c "import struct,sys;d=open(sys.argv[1],'rb').read();print(struct.unpack_from('<H',d,18)[0],struct.unpack_from('<I',d,48)[0])" "$so")
+        sum=$(sha256sum "$so" | cut -d' ' -f1)
+        declared=$(grep -oE 'declare_id!\("[1-9A-HJ-NP-Za-km-z]+"\)' programs/solsus-solana/src/lib.rs | grep -oE '[1-9A-HJ-NP-Za-km-z]{32,44}')
+        {
+          echo "### Program build"
+          echo "| | |"
+          echo "|---|---|"
+          echo "| Agave | \`$(solana --version)\` |"
+          echo "| declare_id! | \`$declared\` |"
+          echo "| ELF | e_machine \`$machine\`, e_flags \`$flags\` |"
+          echo "| Size | $(stat -c %s "$so") bytes |"
+          echo "| SHA-256 | \`$sum\` |"
+        } >> "$GITHUB_STEP_SUMMARY"
+        echo "sha256=$sum" >> "$GITHUB_OUTPUT"
+        echo "declared_id=$declared" >> "$GITHUB_OUTPUT"
+        if [ "$machine" != 247 ] || [ "$flags" != 3 ]; then
+          echo "::error::expected SBPF v3 (e_machine 247, e_flags 3), got e_machine $machine e_flags $flags"
+          exit 1
+        fi
